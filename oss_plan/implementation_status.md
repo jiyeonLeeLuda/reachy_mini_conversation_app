@@ -1,6 +1,9 @@
 # `oss_plan/` 설계·계획 대비 코드베이스 구현 현황
 
-[`oss_plan/`](.) 내 설계·계획 문서 20편과 현재 코드베이스(`src/`, `profiles/`, `tests/`, `docs/`, `scripts/`)를 대조 검토해 **구현 완료 / 부분 구현·잔여 갭 / 미구현 / 계획 외 추가 구현** 항목을 정리한 문서입니다.
+[`oss_plan/`](.) 내 설계·계획 문서 20편과 [`docs/oss_report/시나리오.md`](../docs/oss_report/시나리오.md), 그리고 현재 코드베이스(`src/`, `profiles/`, `tests/`, `docs/`, `scripts/`)를 대조 검토해 **구현 완료 / 부분 구현·잔여 갭 / 미구현 / 계획 외 추가 구현** 항목을 정리한 문서입니다.
+
+- **기구현 기능 사후 태스크 기록**: [`2026-11-28-implemented-features-backfill-plan.md`](2026-11-28-implemented-features-backfill-plan.md)
+- **시나리오 기준 잔여 갭 마감 계획**: [`2026-11-28-scenario-gap-closure-plan.md`](2026-11-28-scenario-gap-closure-plan.md)
 
 ---
 
