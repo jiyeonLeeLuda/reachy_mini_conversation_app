@@ -71,6 +71,6 @@ Write-Host "Starting Conversation App with desk_companion_ko profile..." -Foregr
 $env:REACHY_MINI_HOST = "localhost"
 $env:REACHY_MINI_PORT = "8000"
 $env:REACHY_MINI_CUSTOM_PROFILE = "desk_companion_ko"
-$env:CONVERSATION_BACKEND = "openai"
+$env:CONVERSATION_BACKEND = "gemini"
 
 uv run python -m reachy_mini_conversation_app.main --ui --profile desk_companion_ko

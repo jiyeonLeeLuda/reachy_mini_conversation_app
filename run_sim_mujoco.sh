@@ -118,6 +118,6 @@ say "Starting Conversation App with ${PROFILE} profile..." "$CYAN"
 export REACHY_MINI_HOST="localhost"
 export REACHY_MINI_PORT="$DAEMON_PORT"
 export REACHY_MINI_CUSTOM_PROFILE="$PROFILE"
-export CONVERSATION_BACKEND="openai"
+export CONVERSATION_BACKEND="gemini"
 
 "$VENV_BIN/python" -m reachy_mini_conversation_app.main --ui --profile "$PROFILE" "$@"
