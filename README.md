@@ -525,6 +525,19 @@ Tags are advisory; installation still requires successful MCP validation.
 </details>
 
 <details>
+<summary>Local MCP servers</summary>
+
+An MCP server running on the same machine (for example a personal memory or notes server) can be exposed to the LLM by address, with no Hugging Face Space involved:
+
+```env
+LOCAL_MCP_SERVERS=gbrain=http://127.0.0.1:8791/mcp/
+```
+
+Comma-separate several `alias=url` pairs. Only loopback hosts (`127.0.0.1`, `localhost`, `::1`) are accepted, the URL is used as written, and no auth header is sent. Tools are discovered at startup and on profile changes, named `alias__tool`, and enabled for every profile; a server that is not running is skipped with a warning.
+
+</details>
+
+<details>
 <summary>Multiple robots on the same subnet</summary>
 
 If you run multiple Reachy Mini daemons on the same network, use:

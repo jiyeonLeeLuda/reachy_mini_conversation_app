@@ -17,6 +17,11 @@ from reachy_mini_conversation_app.config import config, list_tool_module_names
 from reachy_mini_conversation_app.mcp_client import McpToolTimeoutError, McpToolInvocationError
 from reachy_mini_conversation_app.tool_spaces import build_remote_client, read_installed_tool_spaces
 from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names
+from reachy_mini_conversation_app.local_mcp_servers import (
+    parse_local_mcp_servers,
+    discover_local_mcp_tools,
+    build_local_remote_client,
+)
 from reachy_mini_conversation_app.tools.tool_constants import SystemTool
 
 
@@ -89,7 +94,7 @@ class Tool(abc.ABC):
 
 
 ALL_TOOLS: Dict[str, Tool] = {}
-_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None] | None = None
+_TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str, str | None] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
 _LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
 _REMOTE_TOOL_RETRY_DELAY_S = 0.25
@@ -338,13 +343,14 @@ def _build_tool_registry(
     return {tool.name: tool for tool in tool_instances}
 
 
-def _tool_registry_signature(instance_path: str | Path | None) -> tuple[str, str, str | None, bool, str | None]:
+def _tool_registry_signature(instance_path: str | Path | None) -> tuple[str, str, str | None, bool, str, str | None]:
     """Return the runtime inputs that determine the active tool registry."""
     return (
         config.REACHY_MINI_CUSTOM_PROFILE or "default",
         _normalize_signature_path(config.PROFILES_DIRECTORY) or "",
         _normalize_signature_path(config.TOOLS_DIRECTORY),
         bool(config.AUTOLOAD_EXTERNAL_TOOLS),
+        config.LOCAL_MCP_SERVERS,
         _normalize_signature_path(instance_path),
     )
 
@@ -422,6 +428,28 @@ def _resolve_remote_tools(tool_names: list[str], instance_path: str | Path | Non
     return remote_tools
 
 
+def _resolve_local_mcp_tools() -> list[RemoteMcpTool]:
+    """Discover tools from LOCAL_MCP_SERVERS; configuring a server enables all its tools, with no profile gating."""
+    local_tools: list[RemoteMcpTool] = []
+    for server in parse_local_mcp_servers(config.LOCAL_MCP_SERVERS):
+        client = build_local_remote_client(server)
+        for remote_tool in discover_local_mcp_tools(client):
+            cache_key = ("local", f"{server.alias}:{remote_tool.namespaced_name}")
+            cached_tool = _LOADED_REMOTE_TOOL_CACHE.get(cache_key)
+            if cached_tool is None:
+                cached_tool = RemoteMcpTool(
+                    slug=server.alias,
+                    name=remote_tool.namespaced_name,
+                    description=remote_tool.description,
+                    parameters_schema=remote_tool.parameters_schema,
+                    client_tool_name=remote_tool.namespaced_name,
+                    client=client,
+                )
+                _LOADED_REMOTE_TOOL_CACHE[cache_key] = cached_tool
+            local_tools.append(cached_tool)
+    return local_tools
+
+
 def _load_enabled_tools(tool_names: list[str], remote_tool_names: set[str]) -> List[type[Tool]]:
     """Load shared and external tools while skipping resolved remote tool IDs."""
     loaded_tool_classes: List[type[Tool]] = []
@@ -479,7 +507,7 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
             logger.info("Reloading tool registry for active profile/configuration change.")
 
         tool_names = _read_profile_tool_names(effective_instance_path)
-        remote_tools = _resolve_remote_tools(tool_names, effective_instance_path)
+        remote_tools = _resolve_remote_tools(tool_names, effective_instance_path) + _resolve_local_mcp_tools()
         remote_tool_names = {tool.name for tool in remote_tools}
         loaded_tool_classes = _load_enabled_tools(tool_names, remote_tool_names)
         tools = _build_tool_registry(
