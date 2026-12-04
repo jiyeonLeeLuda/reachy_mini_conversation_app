@@ -449,6 +449,7 @@ class Config:
     _tools_directory_env = os.getenv("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
     TOOLS_DIRECTORY = Path(_tools_directory_env) if _tools_directory_env else None
     AUTOLOAD_EXTERNAL_TOOLS = _env_flag("AUTOLOAD_EXTERNAL_TOOLS", default=False)
+    LOCAL_MCP_SERVERS = (os.getenv("LOCAL_MCP_SERVERS") or "").strip()  # comma-separated alias=url, loopback only
     REACHY_MINI_CUSTOM_PROFILE: str | None = (
         LOCKED_PROFILE or (os.getenv("REACHY_MINI_CUSTOM_PROFILE") or "").strip() or None
     )
