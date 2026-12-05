@@ -530,12 +530,15 @@ Tags are advisory; installation still requires successful MCP validation.
 An MCP server running on the same machine (for example a personal memory or notes server) can be exposed to the LLM by address, with no Hugging Face Space involved:
 
 ```env
-LOCAL_MCP_SERVERS=gbrain=http://127.0.0.1:8791/mcp/
+LOCAL_MCP_SERVERS=gbrain=http://127.0.0.1:8792/mcp
+LOCAL_MCP_SERVER_TOKEN_GBRAIN=gbrain_...
 ```
 
-Comma-separate several `alias=url` pairs. Only loopback hosts (`127.0.0.1`, `localhost`, `::1`) are accepted, the URL is used as written, and no auth header is sent. Tools are discovered at startup and on profile changes, named `alias__tool`, and enabled for every profile; a server that is not running is skipped with a warning.
+Comma-separate several `alias=url` pairs. Only loopback hosts (`127.0.0.1`, `localhost`, `::1`) are accepted and the URL is used as written. Tools are discovered at startup and on profile changes, named `alias__tool`, and enabled for every profile; a server that is not running is skipped with a warning.
 
-The server must expose a Streamable HTTP MCP endpoint. A server that only speaks stdio (for example `gbrain serve` in its default mode) needs a small HTTP bridge in front of it. Redirects are not followed, so write the URL exactly as the server expects it, trailing slash included.
+A server that requires a token gets it from `LOCAL_MCP_SERVER_TOKEN_<ALIAS>` (alias upper-cased), sent as `Authorization: Bearer`; without the variable no auth header is sent, and the token is never logged. For gbrain, run `gbrain serve --http --port 8792 --surface verbs` (endpoint `http://127.0.0.1:8792/mcp`) and create the token with `gbrain auth create reachy --scopes read`.
+
+The server must expose a Streamable HTTP MCP endpoint. Redirects are not followed, so write the URL exactly as the server expects it.
 
 </details>
 

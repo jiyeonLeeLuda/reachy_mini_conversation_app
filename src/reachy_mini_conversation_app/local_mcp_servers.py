@@ -1,5 +1,6 @@
 """Expose MCP servers running on this machine (``LOCAL_MCP_SERVERS``) as remote tools."""
 
+import os
 import asyncio
 import logging
 from dataclasses import dataclass
@@ -72,12 +73,14 @@ def parse_local_mcp_servers(raw: str) -> list[LocalMcpServer]:
 
 
 def build_local_remote_client(server: LocalMcpServer) -> RemoteMcpToolClient:
-    """Build an MCP client for a local server; no auth header is sent."""
+    """Build an MCP client for a local server, sending a bearer token when ``LOCAL_MCP_SERVER_TOKEN_<ALIAS>`` is set."""
+    # The alias set is dynamic, so the token lives in the environment rather than in config.py.
+    token = os.environ.get(f"LOCAL_MCP_SERVER_TOKEN_{server.alias.upper()}", "").strip()
     return RemoteMcpToolClient(
         RemoteMcpServerConfig(
             alias=server.alias,
             url=server.url,
-            headers={},
+            headers={"Authorization": f"Bearer {token}"} if token else {},
             request_timeout_s=_REQUEST_TIMEOUT_S,
             tool_timeout_s=_TOOL_TIMEOUT_S,
         )
