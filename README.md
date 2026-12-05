@@ -535,6 +535,8 @@ LOCAL_MCP_SERVERS=gbrain=http://127.0.0.1:8791/mcp/
 
 Comma-separate several `alias=url` pairs. Only loopback hosts (`127.0.0.1`, `localhost`, `::1`) are accepted, the URL is used as written, and no auth header is sent. Tools are discovered at startup and on profile changes, named `alias__tool`, and enabled for every profile; a server that is not running is skipped with a warning.
 
+The server must expose a Streamable HTTP MCP endpoint. A server that only speaks stdio (for example `gbrain serve` in its default mode) needs a small HTTP bridge in front of it. Redirects are not followed, so write the URL exactly as the server expects it, trailing slash included.
+
 </details>
 
 <details>

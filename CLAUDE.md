@@ -33,7 +33,7 @@ Reachy Mini를 **감정 반응형 스마트 데스크 동반자**로 만드는 �
 - **감정 모션·댄스**: `dance_emotion_moves.py`, `tools/play_emotion.py`
 - **장기 기억**: `memory.py`, `tools/remember.py` / `tools/forget.py`
 - **페르소나 시스템**: `profiles/` (디렉토리 1개 = 페르소나 1개), `personality.py`
-- **외부 서비스 연동 통로**: `mcp_client.py` (MCP), `tool_spaces.py`
+- **외부 서비스 연동 통로**: `mcp_client.py` (MCP 클라이언트), `tool_spaces.py` (Hugging Face 툴 스페이스 등록), `local_mcp_servers.py` (같은 PC에서 실행 중인 MCP 서버를 `LOCAL_MCP_SERVERS`로 등록)
 
 ## 공모전 기능 → 코드 매핑
 
