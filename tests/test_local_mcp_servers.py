@@ -96,6 +96,41 @@ def test_discover_local_mcp_tools_returns_empty_and_warns_when_server_is_down(
     assert "connection refused" in caplog.text
 
 
+def test_build_local_remote_client_sends_bearer_header_only_when_alias_token_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``LOCAL_MCP_SERVER_TOKEN_<ALIAS>`` (alias upper-cased) becomes an Authorization header; no variable, no header."""
+    monkeypatch.delenv("LOCAL_MCP_SERVER_TOKEN_GBRAIN", raising=False)
+    assert build_local_remote_client(LocalMcpServer("gbrain", GBRAIN_URL)).server.headers == {}
+
+    monkeypatch.setenv("LOCAL_MCP_SERVER_TOKEN_GBRAIN", "gbrain_secret")
+    monkeypatch.setenv("LOCAL_MCP_SERVER_TOKEN_NOTES", "notes_secret")
+    client = build_local_remote_client(LocalMcpServer("gbrain", GBRAIN_URL))
+    assert client.server.headers == {"Authorization": "Bearer gbrain_secret"}
+
+
+def test_local_server_token_never_reaches_repr_or_warning_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The token is only ever placed in the request header, not in the server repr or the unreachable-server warning."""
+    monkeypatch.setenv("LOCAL_MCP_SERVER_TOKEN_GBRAIN", "gbrain_secret")
+
+    async def _fail(self: RemoteMcpToolClient) -> list[RemoteToolSpec]:
+        raise McpTransportError("connection refused")
+
+    monkeypatch.setattr(RemoteMcpToolClient, "list_tool_specs", _fail)
+    server = LocalMcpServer("gbrain", GBRAIN_URL)
+    client = build_local_remote_client(server)
+
+    with caplog.at_level("WARNING"):
+        assert discover_local_mcp_tools(client) == []
+
+    assert "gbrain_secret" not in repr(server)
+    assert "gbrain_secret" not in caplog.text
+    assert "Skipping local MCP server 'gbrain'" in caplog.text
+
+
 def test_initialize_tools_registers_local_server_tools_without_profile_gating(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
