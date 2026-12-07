@@ -64,9 +64,35 @@ def test_profile_listing_requires_profile_document(tmp_path: Path) -> None:
     assert list_profile_names(tmp_path) == ["visible"]
 
 
+VOICE_ONLY_PROFILES = {"deskmate_ko_voice"}  # for bodies without motors or a camera
+BODY_TOOLS = {
+    "dance",
+    "stop_dance",
+    "play_emotion",
+    "stop_emotion",
+    "move_head",
+    "sweep_look",
+    "head_tracking",
+    "camera",
+    "detect_face",
+    "detect_objects",
+}
+
+
+def test_voice_only_profiles_keep_sleep_but_no_body_tools() -> None:
+    """A voice-only profile offers no motion or camera tool but can still go to sleep."""
+    for profile_name in VOICE_ONLY_PROFILES:
+        profile = read_profile_from_directory(profile_name, DEFAULT_PROFILES_DIRECTORY / profile_name)
+
+        assert BODY_TOOLS.isdisjoint(profile.default_tools), profile_name
+        assert {"go_to_sleep", "idle_do_nothing"} <= set(profile.default_tools), profile_name
+
+
 def test_bundled_profiles_enable_head_tracking_by_default() -> None:
-    """Every bundled personality should start with head tracking available."""
+    """Every bundled personality that drives a robot body should start with head tracking available."""
     for profile_name in list_profile_names(DEFAULT_PROFILES_DIRECTORY):
+        if profile_name in VOICE_ONLY_PROFILES:
+            continue
         profile = read_profile_from_directory(profile_name, DEFAULT_PROFILES_DIRECTORY / profile_name)
 
         assert "head_tracking" in profile.default_tools, profile_name
