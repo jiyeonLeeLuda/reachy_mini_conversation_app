@@ -21,6 +21,7 @@ from reachy_mini_conversation_app.utils import (
     setup_logger,
     log_connection_troubleshooting,
 )
+from reachy_mini_conversation_app.empty_robot import EmptyRobot
 from reachy_mini_conversation_app.bookmark_insight_hooks import install_bookmark_insight_hooks
 
 
@@ -131,9 +132,19 @@ def run(
         except Exception as e:
             logger.warning("Failed to load startup settings: %s", e)
 
+    if args.no_robot:
+        # A remote body is the only ear and mouth: no DoA mic array to look toward, and the
+        # wake word must be on so go_to_sleep waits for it instead of exiting.
+        config.REACHY_MINI_AUDIO_PATH = REMOTE_BODY_AUDIO_PATH
+        config.REACHY_MINI_DOA_LOOK = False
+        config.REACHY_MINI_WAKE_WORD_ENABLED = True
+        logger.info("--no-robot: audio path is the remote body; no microphone or speaker until one connects.")
+        if get_conversation_backend() != GEMINI_BACKEND:
+            logger.warning("--no-robot: only the Gemini backend can sleep and wake; going to sleep will exit the app.")
+
     # Resolved once: a later env reload (settings UI) must not switch the audio path under a running stream.
     use_remote_body = config.REACHY_MINI_AUDIO_PATH == REMOTE_BODY_AUDIO_PATH
-    if use_remote_body:
+    if use_remote_body and not args.no_robot:
         logger.info("REACHY_MINI_AUDIO_PATH=remote_body: the robot's microphone and speaker stay unused.")
 
     if get_conversation_backend() == OPENAI_BACKEND:
@@ -160,6 +171,10 @@ def run(
     from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, initialize_tools
     from reachy_mini_conversation_app.audio.remote_body import RemoteBodyAudioIO
     from reachy_mini_conversation_app.conversation_handler import ConversationHandler
+
+    if robot is None and args.no_robot:
+        logger.info("--no-robot: running without a Reachy Mini daemon.")
+        robot = EmptyRobot()
 
     if robot is None:
         try:

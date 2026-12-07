@@ -333,6 +333,7 @@ The app runs in console mode. Add `--ui` to serve the web interface at http://12
 | `--ui` | `False` | Serve the web UI at http://127.0.0.1:7860/, in addition to console mode. |
 | `--robot-name` | `None` | Optional. Connect to a specific robot by name when running multiple daemons on the same subnet. See [Multiple robots on the same subnet](#advanced-features). |
 | `--debug` | `False` | Enable verbose logging for troubleshooting. |
+| `--no-robot` | `False` | Run without a Reachy Mini daemon. Audio comes from a remote body (`REACHY_MINI_AUDIO_PATH=remote_body`), the web server starts even without `--ui`, sound-direction gaze is off and the wake word is on. The body connects to `ws://<host>:7860/body` and must send the `REMOTE_BODY_TOKEN` value in its first message; with an empty token `/body` stays closed. That first message (`hello`) may also carry `play_rate` (integer 16000, 24000 or 48000; 16000 when left out): the app sends answer audio at that rate in 20 ms frames (960 bytes at 24000), resampling only when it differs from the model's 24 kHz. It may also carry `play_highpass_hz` (a number from 20 to 2000; 0 or left out means no filter): the app then filters answer audio below that frequency out before sending it, for a small speaker that distorts on bass. Mic audio from the body is always 16 kHz. `REACHY_MINI_AUDIO_PATH=remote_body` gives the same audio path while still using a daemon. Pair it with `--profile deskmate_ko_voice`, a profile without motion or camera tools. |
 
 ### Examples
 

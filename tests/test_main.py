@@ -68,6 +68,7 @@ def test_run_exits_when_gemini_backend_missing_api_key(monkeypatch: pytest.Monke
         robot_name=None,
         no_camera=True,
         ui=False,
+        no_robot=False,
     )
     fake_robot = MagicMock()
     fake_robot.media = MagicMock()
@@ -106,6 +107,69 @@ def isolated_runtime_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "REACHY_MINI_WAKE_WORD_ENABLED", False)
     monkeypatch.setattr(config, "REACHY_MINI_AUDIO_PATH", ROBOT_AUDIO_PATH)
     monkeypatch.setenv("REACHY_MINI_APP_TIMEOUT_MINUTES", "0")
+
+
+@pytest.mark.usefixtures("isolated_runtime_config")
+def test_run_with_no_robot_starts_without_a_daemon(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """--no-robot uses the empty robot, serves the web UI without --ui, skips DoA and enables the wake word."""
+    import uvicorn
+
+    from reachy_mini_conversation_app.config import REMOTE_BODY_AUDIO_PATH, config
+    from reachy_mini_conversation_app.console import LocalStream
+    from reachy_mini_conversation_app.empty_robot import EmptyRobot
+    from reachy_mini_conversation_app.audio.remote_body import RemoteBodyAudioIO
+
+    daemon_robot = MagicMock()
+    monkeypatch.setattr(main_mod, "ReachyMini", daemon_robot)
+    # setup_logger reconfigures the root logger, which would drop caplog's handler.
+    monkeypatch.setattr(main_mod, "setup_logger", lambda _debug: logging.getLogger(__name__))
+    monkeypatch.setattr(main_mod, "install_bookmark_insight_hooks", MagicMock())
+    monkeypatch.setattr("reachy_mini_conversation_app.huggingface_realtime.HuggingFaceRealtimeHandler", MagicMock())
+    monkeypatch.setattr("reachy_mini_conversation_app.tools.core_tools.initialize_tools", MagicMock())
+    sound_watcher = MagicMock()
+    monkeypatch.setattr("reachy_mini_conversation_app.sound_direction.SoundDirectionWatcher", sound_watcher)
+    ui_server = MagicMock()
+    monkeypatch.setattr(uvicorn, "Server", ui_server)
+    launched: list[LocalStream] = []
+    monkeypatch.setattr(LocalStream, "launch", lambda self: launched.append(self))
+
+    main_mod.run(_no_daemon_args(no_robot=True))
+
+    daemon_robot.assert_not_called()
+    assert len(launched) == 1
+    assert isinstance(launched[0]._robot, EmptyRobot)
+    assert launched[0]._wake_listener is not None
+    ui_server.assert_called_once()
+    assert ui_server.call_args.args[0].port == 7860
+    sound_watcher.assert_not_called()
+    assert config.REACHY_MINI_AUDIO_PATH == REMOTE_BODY_AUDIO_PATH
+    assert isinstance(launched[0]._audio_io, RemoteBodyAudioIO)
+    assert "going to sleep will exit the app" in caplog.text
+
+
+@pytest.mark.usefixtures("isolated_runtime_config")
+def test_run_without_no_robot_still_connects_to_the_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without --no-robot, run() connects to the daemon and leaves the DoA and wake-word settings alone."""
+    from reachy_mini_conversation_app.config import ROBOT_AUDIO_PATH, config
+
+    daemon_robot = MagicMock(side_effect=ConnectionError("no daemon"))
+    monkeypatch.setattr(main_mod, "ReachyMini", daemon_robot)
+
+    def fake_exit(code: int) -> None:
+        raise SystemExit(code)
+
+    monkeypatch.setattr("sys.exit", fake_exit)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main_mod.run(_no_daemon_args(no_robot=False))
+
+    assert exit_info.value.code == 1
+    daemon_robot.assert_called_once()
+    assert config.REACHY_MINI_DOA_LOOK is True
+    assert config.REACHY_MINI_WAKE_WORD_ENABLED is False
+    assert config.REACHY_MINI_AUDIO_PATH == ROBOT_AUDIO_PATH
 
 
 @pytest.mark.usefixtures("isolated_runtime_config")

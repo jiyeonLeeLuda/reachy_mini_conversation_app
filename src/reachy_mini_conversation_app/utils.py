@@ -28,6 +28,13 @@ def parse_args() -> tuple[argparse.Namespace, list]:  # type: ignore
         default=None,
         help="[Optional] Personality profile name to use (e.g. desk_companion_ko).",
     )
+    parser.add_argument(
+        "--no-robot",
+        default=False,
+        action="store_true",
+        help="Run without a Reachy Mini daemon: audio comes from a remote body, the web server always starts, "
+        "sound-direction gaze is off and the wake word is on.",
+    )
     subparsers = parser.add_subparsers(dest="command")
     tool_spaces_parser = subparsers.add_parser("tool-spaces", help="Manage installed Hugging Face Space tool sources")
     tool_spaces_subparsers = tool_spaces_parser.add_subparsers(dest="tool_spaces_command", required=True)
