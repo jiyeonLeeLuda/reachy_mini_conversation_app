@@ -44,6 +44,7 @@ from reachy_mini_conversation_app.config import (
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, audio_to_float32
 from reachy_mini_conversation_app.audio_service import AudioDeviceService
+from reachy_mini_conversation_app.audio.audio_io import AudioIO, MicFrame, RobotAudioIO
 from reachy_mini_conversation_app.camera_service import CameraService
 from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
 from reachy_mini_conversation_app.tools.core_tools import initialize_tools
@@ -55,7 +56,6 @@ from reachy_mini_conversation_app.personality_routes import (
 from reachy_mini_conversation_app.profile_tool_routes import register_profile_tool_methods
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.conversation_handler import ConversationHandler
-from reachy_mini_conversation_app.audio.playback_pipeline import pin_playback_mixer_caps
 from reachy_mini_conversation_app.bookmark_insight_routes import (
     build_bookmark_insight_ops,
     register_bookmark_insight_methods,
@@ -125,14 +125,17 @@ class LocalStream:
         instance_path: Optional[str] = None,
         handler_factory: HandlerFactory | None = None,
         startup_voice: Optional[str] = None,
+        audio_io: AudioIO | None = None,
     ):
         """Initialize the stream with a realtime handler and pipelines.
 
         - ``settings_app``: the Reachy Mini Apps FastAPI to attach settings endpoints.
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
         - ``handler_factory``: builds a fresh handler for the currently selected backend.
+        - ``audio_io``: the mic/speaker for the whole run; defaults to the robot's own.
         """
         self._robot = robot
+        self._audio_io: AudioIO = audio_io or RobotAudioIO(robot)
         self._stop_event = asyncio.Event()
         self._restart_requested = asyncio.Event()
         self._tasks: List[asyncio.Task[None]] = []
@@ -444,6 +447,10 @@ class LocalStream:
             self._backend_error = self._format_backend_error(error)
         elif state != "disconnected":
             self._backend_error = None
+
+    def _backend_ready(self) -> bool:
+        """Whether the backend session is open for conversation (not closed for wake-word standby)."""
+        return self.handler._is_connected() and not getattr(self.handler, "_local_standby", False)
 
     def _backend_connection_status(self) -> dict[str, object]:
         """Return the backend connection state exposed in the settings API."""
@@ -1004,6 +1011,7 @@ class LocalStream:
 
         rpc.mount(settings_app)
         self._rpc = rpc
+        self._audio_io.mount(settings_app, self._backend_ready)
 
         try:
             personality_ops = build_personality_ops(
@@ -1166,9 +1174,7 @@ class LocalStream:
             self._set_backend_connection_state("not_started")
 
         # Start media after key is set/available
-        pin_playback_mixer_caps(self._robot, logger=logger)
-        self._robot.media.start_recording()
-        self._robot.media.start_playing()
+        self._audio_io.start()
 
         async def runner() -> None:
             # Capture loop for cross-thread personality actions and wake-word dispatch.
@@ -1211,20 +1217,12 @@ class LocalStream:
 
         # Stop media pipelines FIRST before cancelling async tasks
         # This ensures clean shutdown before PortAudio cleanup
-        try:
-            self._robot.media.stop_recording()
-        except Exception as e:
-            logger.debug(f"Error stopping recording (may already be stopped): {e}")
+        self._audio_io.stop()
 
         try:
             self._audio_service.close()
         except Exception as e:
             logger.debug("Error stopping audio service: %s", e)
-
-        try:
-            self._robot.media.stop_playing()
-        except Exception as e:
-            logger.debug(f"Error stopping playback (may already be stopped): {e}")
 
         # close() runs on watcher threads, loop-owned state must change on the loop.
         loop = self._asyncio_loop
@@ -1237,21 +1235,9 @@ class LocalStream:
                 loop.call_soon_threadsafe(task.cancel)
 
     def clear_audio_queue(self) -> None:
-        """Flush queued playback audio immediately on user barge-in.
-
-        Calls the SDK's ``clear_player()`` — now a first-class flush on both
-        the local GStreamer and WebRTC backends (the WebRTC one also tells the
-        daemon to drop audio already queued for the speaker). Falls back to the
-        deprecated ``clear_output_buffer()`` only for older SDKs.
-        """
+        """Flush queued playback audio immediately on user barge-in."""
         logger.info("User intervention: flushing player queue")
-        audio = getattr(self._robot.media, "audio", None)
-        if audio is not None:
-            if hasattr(audio, "clear_player") and callable(audio.clear_player):
-                audio.clear_player()
-            elif hasattr(audio, "clear_output_buffer") and callable(audio.clear_output_buffer):
-                # Older SDK without clear_player(); best-effort.
-                audio.clear_output_buffer()
+        self._audio_io.flush()
         # Drain the handler's pending output in place — do NOT replace the
         # queue object, since emit() may be awaiting it (wait_for_item).
         self._drain_output_queue()
@@ -1269,13 +1255,13 @@ class LocalStream:
 
     async def record_loop(self) -> None:
         """Read mic frames from the recorder and forward them to the handler."""
-        input_sample_rate = self._robot.media.get_input_audio_samplerate()
+        input_sample_rate = self._audio_io.input_sample_rate()
         logger.debug("Audio recording started at %d Hz", input_sample_rate)
 
         while not self._stop_event.is_set():
-            audio_frame = self._audio_service.get_audio_sample()
+            audio_frame: MicFrame | None = self._audio_service.get_audio_sample()
             if audio_frame is None:
-                audio_frame = self._robot.media.get_audio_sample()
+                audio_frame = await self._audio_io.read_frame()
             if audio_frame is not None:
                 # Feed raw frames to the wake listener before noise gate / mute so
                 # wake words are heard even while the robot is sleeping or muted.
@@ -1310,7 +1296,7 @@ class LocalStream:
                         )
 
             elif isinstance(handler_output, tuple):
-                _, audio_data = handler_output
+                sample_rate, audio_data = handler_output
 
                 # Skip empty audio frames
                 if audio_data.size == 0:
@@ -1328,7 +1314,7 @@ class LocalStream:
                 # Cast if needed
                 audio_frame = audio_to_float32(audio_data)
 
-                self._robot.media.push_audio_sample(audio_frame)
+                self._audio_io.play(audio_frame, int(sample_rate))
                 self._emit_level("assistant", audio_frame)
 
             else:

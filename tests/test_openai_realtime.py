@@ -351,6 +351,22 @@ async def test_emit_keeps_audio_when_device_matches_model_rate(monkeypatch: Any)
 
 
 @pytest.mark.asyncio
+async def test_emit_keeps_model_rate_when_the_audio_path_resamples(monkeypatch: Any) -> None:
+    """On the remote body path, 24 kHz model audio is emitted untouched even if the robot speaker is 16 kHz."""
+    handler = _make_handler()
+    handler.deps.answer_audio_at_model_rate = True
+    handler.deps.reachy_mini.media.get_output_audio_samplerate.return_value = 16000
+    pcm = np.arange(240, dtype=np.int16).reshape(1, -1)
+    monkeypatch.setattr(conv_mod, "wait_for_item", AsyncMock(return_value=(24000, pcm)))
+
+    rate, audio = await handler.emit()
+
+    assert rate == 24000
+    assert audio is pcm
+    handler.deps.reachy_mini.media.get_output_audio_samplerate.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_receive_monoizes_stereo_frames_before_upload() -> None:
     """Channels-last stereo float frames must reach the server as mono 24 kHz PCM16."""
     appended: list[str] = []

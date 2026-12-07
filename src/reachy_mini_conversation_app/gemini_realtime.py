@@ -287,6 +287,12 @@ class GeminiRealtimeHandler(ConversationHandler):
         if cached is not None:
             return cached
 
+        if getattr(self.deps, "answer_audio_at_model_rate", False) is True:
+            # The remote body resamples to its own rate; the robot speaker's rate does not apply.
+            self._output_sample_rate = GEMINI_OUTPUT_SAMPLE_RATE
+            logger.info("Playback sample rate: model rate %d Hz (the audio path resamples)", GEMINI_OUTPUT_SAMPLE_RATE)
+            return GEMINI_OUTPUT_SAMPLE_RATE
+
         rate = _FALLBACK_OUTPUT_SAMPLE_RATE
         try:
             reported = self.deps.reachy_mini.media.get_output_audio_samplerate()

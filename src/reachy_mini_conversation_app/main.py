@@ -91,6 +91,7 @@ def run(
     from reachy_mini_conversation_app.config import (
         GEMINI_BACKEND,
         OPENAI_BACKEND,
+        REMOTE_BODY_AUDIO_PATH,
         HF_LOCAL_CONNECTION_MODE,
         config,
         set_instance_path,
@@ -130,6 +131,11 @@ def run(
         except Exception as e:
             logger.warning("Failed to load startup settings: %s", e)
 
+    # Resolved once: a later env reload (settings UI) must not switch the audio path under a running stream.
+    use_remote_body = config.REACHY_MINI_AUDIO_PATH == REMOTE_BODY_AUDIO_PATH
+    if use_remote_body:
+        logger.info("REACHY_MINI_AUDIO_PATH=remote_body: the robot's microphone and speaker stay unused.")
+
     if get_conversation_backend() == OPENAI_BACKEND:
         logger.info("Configured OpenAI realtime backend, model: %s", config.OPENAI_REALTIME_MODEL)
         if not (config.OPENAI_API_KEY or "").strip():
@@ -152,6 +158,7 @@ def run(
 
     from reachy_mini_conversation_app.console import LocalStream
     from reachy_mini_conversation_app.tools.core_tools import ToolDependencies, initialize_tools
+    from reachy_mini_conversation_app.audio.remote_body import RemoteBodyAudioIO
     from reachy_mini_conversation_app.conversation_handler import ConversationHandler
 
     if robot is None:
@@ -225,6 +232,7 @@ def run(
         movement_manager=movement_manager,
         instance_path=instance_path,
         camera_enabled=not args.no_camera,
+        answer_audio_at_model_rate=use_remote_body,
     )
 
     def build_handler(startup_voice: Optional[str] = None) -> ConversationHandler:
@@ -269,8 +277,10 @@ def run(
     stream_manager: LocalStream | None = None
     own_ui_server = None
 
+    # A remote body connects through the web server, so it starts even without --ui.
+    serve_own_ui = (args.ui or use_remote_body) and settings_app is None
     effective_settings_app = settings_app
-    if args.ui and settings_app is None:
+    if serve_own_ui:
         effective_settings_app = FastAPI()
 
         @effective_settings_app.middleware("http")
@@ -287,6 +297,7 @@ def run(
         instance_path=instance_path,
         handler_factory=build_handler,
         startup_voice=startup_settings.voice,
+        audio_io=RemoteBodyAudioIO(config.REMOTE_BODY_TOKEN) if use_remote_body else None,
     )
 
     # The page is served immediately, so the API must be live before the slow startup work below.
@@ -424,7 +435,7 @@ def run(
             # Class attribute so UI-triggered handler rebuilds inherit the watcher.
             type(handler).sound_watcher = sound_watcher
 
-    if args.ui and settings_app is None and effective_settings_app is not None:
+    if serve_own_ui and effective_settings_app is not None:
         import uvicorn
 
         own_ui_server = uvicorn.Server(

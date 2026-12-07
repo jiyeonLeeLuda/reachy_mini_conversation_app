@@ -88,6 +88,12 @@ HF_LOCAL_CONNECTION_MODE = "local"
 HF_DEPLOYED_CONNECTION_MODE = "deployed"
 HF_REALTIME_SESSION_PROXY_URL = "https://pollen-robotics-reachy-mini-realtime-url.hf.space/session"
 
+# --- Audio path: the robot's own mic/speaker or a remote body ----------------
+AUDIO_PATH_ENV = "REACHY_MINI_AUDIO_PATH"
+ROBOT_AUDIO_PATH = "robot"
+REMOTE_BODY_AUDIO_PATH = "remote_body"
+REMOTE_BODY_TOKEN_ENV = "REMOTE_BODY_TOKEN"
+
 # --- OpenAI realtime backend (Korean voice baseline) -------------------------
 CONVERSATION_BACKEND_ENV = "CONVERSATION_BACKEND"
 OPENAI_BACKEND = "openai"
@@ -242,6 +248,17 @@ def _normalize_conversation_backend(value: str | None) -> str:
         value,
     )
     return HF_BACKEND
+
+
+def _normalize_audio_path(value: str | None) -> str:
+    """Return the audio path: the robot's mic/speaker (default) or a remote body."""
+    candidate = (value or "").strip().lower()
+    if not candidate or candidate == ROBOT_AUDIO_PATH:
+        return ROBOT_AUDIO_PATH
+    if candidate == REMOTE_BODY_AUDIO_PATH:
+        return REMOTE_BODY_AUDIO_PATH
+    logger.warning("Invalid %s=%r. Expected robot or remote_body; using robot.", AUDIO_PATH_ENV, value)
+    return ROBOT_AUDIO_PATH
 
 
 def _normalize_transcription_language(value: str | None) -> str:
@@ -433,6 +450,8 @@ class Config:
     REACHY_MINI_WAKE_WORD_ENABLED = _env_flag("REACHY_MINI_WAKE_WORD_ENABLED", default=False)
     REACHY_MINI_WAKE_ENGINE = (os.getenv("REACHY_MINI_WAKE_ENGINE") or "openwakeword").strip()
     REACHY_MINI_WAKE_MODEL_PATH = (os.getenv("REACHY_MINI_WAKE_MODEL_PATH") or "").strip()
+    REACHY_MINI_AUDIO_PATH = _normalize_audio_path(os.getenv(AUDIO_PATH_ENV))
+    REMOTE_BODY_TOKEN = (os.getenv(REMOTE_BODY_TOKEN_ENV) or "").strip()
 
     logger.debug(
         "Backend: %s, HF mode: %s, HF session URL set: %s, HF direct URL set: %s",
@@ -578,6 +597,8 @@ def refresh_runtime_config_from_env() -> None:
     config.REACHY_MINI_WAKE_WORD_ENABLED = _env_flag("REACHY_MINI_WAKE_WORD_ENABLED", default=False)
     config.REACHY_MINI_WAKE_ENGINE = (os.getenv("REACHY_MINI_WAKE_ENGINE") or "openwakeword").strip()
     config.REACHY_MINI_WAKE_MODEL_PATH = (os.getenv("REACHY_MINI_WAKE_MODEL_PATH") or "").strip()
+    config.REACHY_MINI_AUDIO_PATH = _normalize_audio_path(os.getenv(AUDIO_PATH_ENV))
+    config.REMOTE_BODY_TOKEN = (os.getenv(REMOTE_BODY_TOKEN_ENV) or "").strip()
     config.REACHY_MINI_CUSTOM_PROFILE = (
         LOCKED_PROFILE or (os.getenv("REACHY_MINI_CUSTOM_PROFILE") or "").strip() or None
     )

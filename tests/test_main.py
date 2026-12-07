@@ -1,5 +1,6 @@
 """Tests for app-level runtime behavior."""
 
+import logging
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -80,3 +81,58 @@ def test_run_exits_when_gemini_backend_missing_api_key(monkeypatch: pytest.Monke
     monkeypatch.delenv("CONVERSATION_BACKEND", raising=False)
     refresh_runtime_config_from_env()
     assert config.CONVERSATION_BACKEND != GEMINI_BACKEND or True  # restore side-effect
+
+
+def _no_daemon_args(*, no_robot: bool) -> SimpleNamespace:
+    return SimpleNamespace(
+        command=None,
+        debug=False,
+        profile=None,
+        robot_name=None,
+        no_camera=True,
+        ui=False,
+        no_robot=no_robot,
+    )
+
+
+@pytest.fixture
+def isolated_runtime_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the config fields run() reads or overrides so each test restores them."""
+    from reachy_mini_conversation_app.config import HF_BACKEND, ROBOT_AUDIO_PATH, config
+
+    monkeypatch.setattr(config, "CONVERSATION_BACKEND", HF_BACKEND)
+    monkeypatch.setattr(config, "REACHY_MINI_HOST", None)
+    monkeypatch.setattr(config, "REACHY_MINI_DOA_LOOK", True)
+    monkeypatch.setattr(config, "REACHY_MINI_WAKE_WORD_ENABLED", False)
+    monkeypatch.setattr(config, "REACHY_MINI_AUDIO_PATH", ROBOT_AUDIO_PATH)
+    monkeypatch.setenv("REACHY_MINI_APP_TIMEOUT_MINUTES", "0")
+
+
+@pytest.mark.usefixtures("isolated_runtime_config")
+@pytest.mark.parametrize("audio_path", ["robot", "remote_body"])
+def test_run_with_a_daemon_picks_the_audio_path_once(monkeypatch: pytest.MonkeyPatch, audio_path: str) -> None:
+    """With a daemon, REACHY_MINI_AUDIO_PATH picks the stream's audio; remote_body also starts the web server."""
+    import uvicorn
+
+    from reachy_mini_conversation_app.config import config
+    from reachy_mini_conversation_app.console import LocalStream
+    from reachy_mini_conversation_app.audio.audio_io import RobotAudioIO
+    from reachy_mini_conversation_app.audio.remote_body import RemoteBodyAudioIO
+
+    monkeypatch.setattr(config, "REACHY_MINI_AUDIO_PATH", audio_path)
+    monkeypatch.setattr(config, "REMOTE_BODY_TOKEN", "secret")
+    monkeypatch.setattr(main_mod, "setup_logger", lambda _debug: logging.getLogger(__name__))
+    monkeypatch.setattr(main_mod, "install_bookmark_insight_hooks", MagicMock())
+    monkeypatch.setattr("reachy_mini_conversation_app.huggingface_realtime.HuggingFaceRealtimeHandler", MagicMock())
+    monkeypatch.setattr("reachy_mini_conversation_app.tools.core_tools.initialize_tools", MagicMock())
+    monkeypatch.setattr("reachy_mini_conversation_app.sound_direction.SoundDirectionWatcher", MagicMock())
+    ui_server = MagicMock()
+    monkeypatch.setattr(uvicorn, "Server", ui_server)
+    launched: list[LocalStream] = []
+    monkeypatch.setattr(LocalStream, "launch", lambda self: launched.append(self))
+
+    main_mod.run(_no_daemon_args(no_robot=False), robot=MagicMock())
+
+    expected = RemoteBodyAudioIO if audio_path == "remote_body" else RobotAudioIO
+    assert isinstance(launched[0]._audio_io, expected)
+    assert ui_server.called is (audio_path == "remote_body")

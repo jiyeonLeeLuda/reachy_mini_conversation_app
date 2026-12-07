@@ -48,6 +48,9 @@ class ToolDependencies:
     camera_enabled: bool = False
     motion_duration_s: float = 1.0
     go_to_sleep: Callable[[], dict[str, Any]] | None = None
+    # True when the audio path resamples answer audio itself (the remote body): the
+    # backends then emit model audio at its own rate instead of the robot speaker's.
+    answer_audio_at_model_rate: bool = False
 
 
 class ToolSpec(TypedDict):

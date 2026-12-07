@@ -363,6 +363,12 @@ class OpenAIRealtimeHandler(HuggingFaceRealtimeHandler):
         if cached is not None:
             return cached
 
+        if getattr(self.deps, "answer_audio_at_model_rate", False) is True:
+            # The remote body resamples to its own rate; the robot speaker's rate does not apply.
+            self._output_sample_rate = self.SAMPLE_RATE
+            logger.info("Playback sample rate: model rate %d Hz (the audio path resamples)", self.SAMPLE_RATE)
+            return self.SAMPLE_RATE
+
         rate = FALLBACK_OUTPUT_SAMPLE_RATE
         try:
             reported = self.deps.reachy_mini.media.get_output_audio_samplerate()
