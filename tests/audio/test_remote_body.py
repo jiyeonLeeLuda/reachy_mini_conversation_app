@@ -148,6 +148,16 @@ class _FakeHandler:
         for output in outputs or []:
             self.output_queue.put_nowait(output)
         self.connected = True
+        self.translation_enabled = False
+        self.translation_toggles: list[str] = []
+
+    def translation_mode_enabled(self) -> bool:
+        return self.translation_enabled
+
+    async def flip_translation_mode(self, *, trigger: str = "triple_tap") -> bool:
+        self.translation_enabled = not self.translation_enabled
+        self.translation_toggles.append(trigger)
+        return True
 
     def _is_connected(self) -> bool:
         return self.connected
@@ -497,6 +507,44 @@ async def test_listen_off_drops_frames_and_is_logged(
     assert [int(audio[0]) for _, audio in local_app.wake_frames] == [222]
     assert caplog.text.count("listen switch off") == 1
     assert caplog.text.count("listen switch on") == 1
+
+
+@pytest.mark.asyncio
+async def test_translation_toggle_triple_tap_flips_mode_and_syncs_on_connect(
+    local_app: _LocalApp, server: _BodyServer
+) -> None:
+    """Connect syncs the current mode; each triple-tap request flips it in the handler."""
+    local_app.stream._asyncio_loop = asyncio.get_running_loop()  # type: ignore[assignment]
+    async with FakeBody(server.url) as body:
+        await body.hello()
+        assert await body.receive() == {"type": "translation_mode", "enabled": False, "trigger": "sync"}
+        assert await body.receive_control("state") == {"type": "state", "value": "awake"}
+
+        await body.send_json({"type": "translation_toggle", "trigger": "triple_tap"})
+        await _until(lambda: local_app.handler.translation_enabled)
+        await body.send_json({"type": "translation_toggle", "trigger": "triple_tap"})
+        await _until(lambda: not local_app.handler.translation_enabled)
+
+    assert local_app.handler.translation_toggles == ["triple_tap", "triple_tap"]
+
+
+@pytest.mark.asyncio
+async def test_translation_wait_shows_during_playback_and_clears_after_play_done(
+    local_app: _LocalApp, server: _BodyServer
+) -> None:
+    """In translation mode, playback shows the muted-mic icon until play_done (D-08/D-30)."""
+    local_app.handler.translation_enabled = True
+    body = await _connect_ready(server.url)
+    local_app.audio_io.play(np.full(320, 0.1, dtype=np.float32))
+    assert await body.receive_control("translation_wait") == {
+        "type": "translation_wait",
+        "show": True,
+        "reason": "speaking",
+    }
+    assert await body.receive_control("play_end") == {"type": "play_end"}
+    await body.send_json({"type": "play_done"})
+    assert await body.receive_control("translation_wait") == {"type": "translation_wait", "show": False}
+    await body.__aexit__()
 
 
 @pytest.mark.asyncio

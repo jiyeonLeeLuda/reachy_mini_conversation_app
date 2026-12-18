@@ -167,6 +167,14 @@ class LocalStream:
         # single slot, so LocalStream fans (role, text, final) out from it.
         self._extra_transcript_observers: list[Callable[[str, str, bool], None]] = []
         self._install_handler(handler)
+        # Remote body triple tap -> translation mode toggle. The callbacks read
+        # self.handler at call time, so handler rebuilds keep working.
+        set_toggle = getattr(self._audio_io, "set_translation_toggle_handler", None)
+        if callable(set_toggle):
+            set_toggle(self._on_body_translation_toggle)
+        set_provider = getattr(self._audio_io, "set_translation_mode_provider", None)
+        if callable(set_provider):
+            set_provider(self._translation_mode_enabled)
 
     def _install_handler(self, handler: ConversationHandler) -> None:
         """Set the active handler and wire LocalStream-owned helpers into it."""
@@ -199,6 +207,47 @@ class LocalStream:
                 observer(role, text, final)
             except Exception:
                 logger.debug("transcript observer raised (ignored)", exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Remote body translation toggle (triple tap)
+    # ------------------------------------------------------------------
+
+    def _translation_mode_enabled(self) -> bool:
+        checker = getattr(self.handler, "translation_mode_enabled", None)
+        return bool(checker()) if callable(checker) else False
+
+    def _on_body_translation_toggle(self) -> None:
+        """Body asked (triple tap) to flip translation mode; runs on the web loop."""
+        loop = self._asyncio_loop
+        if loop is None or not loop.is_running():
+            logger.warning("Translation toggle from body ignored: conversation loop is not running yet.")
+            return
+        future = asyncio.run_coroutine_threadsafe(self._toggle_translation_mode_from_body(), loop)
+
+        def _log_failure(done: Any) -> None:
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                logger.error(
+                    "Translation toggle from body failed.",
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+
+        future.add_done_callback(_log_failure)
+
+    async def _toggle_translation_mode_from_body(self) -> None:
+        handler = self.handler
+        flip = getattr(handler, "flip_translation_mode", None)
+        if callable(flip):
+            await flip(trigger="triple_tap")
+            return
+        toggle = getattr(handler, "toggle_translation_mode", None)
+        checker = getattr(handler, "translation_mode_enabled", None)
+        if not callable(toggle) or not callable(checker):
+            logger.warning("Translation toggle from body ignored: backend has no translation mode.")
+            return
+        await toggle(not checker(), trigger="triple_tap")
 
     # ------------------------------------------------------------------
     # Wake-word listener helpers
@@ -238,6 +287,12 @@ class LocalStream:
         a loop, or directly from the worker thread otherwise).  Stops the listener,
         runs the wake-up motion, then exits local standby on the handler.
         """
+        # D-19: wake words are ignored while translation mode is on; only
+        # "번역 모드 꺼줘" and triple tap turn it off.
+        checker = getattr(self.handler, "translation_mode_enabled", None)
+        if callable(checker) and checker():
+            logger.info("Wake phrase %r ignored: translation mode is on.", phrase)
+            return
         logger.info("Wake phrase %r detected — starting wake-up sequence.", phrase)
         if self._wake_listener is not None:
             self._wake_listener.stop()
@@ -1288,7 +1343,24 @@ class LocalStream:
             if isinstance(handler_output, AdditionalOutputs):
                 for msg in handler_output.args:
                     content = msg.get("content", "")
-                    if isinstance(content, str):
+                    if msg.get("role") == "translation_caption" and isinstance(content, dict):
+                        # Metadata only in the log; caption text goes to the body (D-24).
+                        logger.info(
+                            "[translation] caption turn_id=%s seq=%s is_final=%s chars=%d",
+                            content.get("turn_id"),
+                            content.get("seq"),
+                            content.get("is_final"),
+                            len(str(content.get("text", ""))),
+                        )
+                        self._audio_io.send_translation_caption(content)
+                    elif msg.get("role") == "translation_mode" and isinstance(content, dict):
+                        logger.info(
+                            "[translation] mode enabled=%s trigger=%s",
+                            content.get("enabled"),
+                            content.get("trigger"),
+                        )
+                        self._audio_io.send_translation_mode(content)
+                    elif isinstance(content, str):
                         logger.info(
                             "role=%s content=%s",
                             msg.get("role"),

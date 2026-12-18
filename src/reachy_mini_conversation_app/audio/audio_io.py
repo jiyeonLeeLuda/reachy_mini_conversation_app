@@ -1,7 +1,7 @@
 """Where the conversation's audio comes from and goes to: the robot or a remote body."""
 
 import logging
-from typing import Protocol
+from typing import Any, Protocol
 from collections.abc import Callable
 
 import numpy as np
@@ -46,6 +46,22 @@ class AudioIO(Protocol):
 
     def mount(self, app: FastAPI, is_awake: Callable[[], bool]) -> None:
         """Register any web routes this audio path needs on the settings app."""
+        ...
+
+    def send_translation_caption(self, caption: dict[str, Any]) -> None:
+        """Show one translation caption; only a body with a screen can."""
+        ...
+
+    def send_translation_mode(self, mode: dict[str, Any]) -> None:
+        """Tell the body translation mode turned on/off (SDD 3-1-4)."""
+        ...
+
+    def set_translation_toggle_handler(self, handler: Callable[[], None]) -> None:
+        """Register the callback for a body's triple-tap translation_toggle."""
+        ...
+
+    def set_translation_mode_provider(self, provider: Callable[[], bool]) -> None:
+        """Register how to read the current translation mode for body sync."""
         ...
 
 
@@ -98,3 +114,22 @@ class RobotAudioIO:
 
     def mount(self, app: FastAPI, is_awake: Callable[[], bool]) -> None:
         """Register nothing: the robot's audio needs no web route."""
+
+    def send_translation_caption(self, caption: dict[str, Any]) -> None:
+        """Drop the caption: the robot path has no caption screen."""
+        logger.debug(
+            "Dropping translation caption turn_id=%s seq=%s (no caption screen).",
+            caption.get("turn_id"),
+            caption.get("seq"),
+        )
+
+
+    def send_translation_mode(self, mode: dict[str, Any]) -> None:
+        """Drop the mode notice: the robot path has no caption screen."""
+        logger.debug("Dropping translation mode enabled=%s (no caption screen).", mode.get("enabled"))
+
+    def set_translation_toggle_handler(self, handler: Callable[[], None]) -> None:
+        """Ignore: the robot path has no body that can triple-tap."""
+
+    def set_translation_mode_provider(self, provider: Callable[[], bool]) -> None:
+        """Ignore: the robot path has no body to sync.""" 

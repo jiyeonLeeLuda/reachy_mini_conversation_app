@@ -9,6 +9,7 @@ default_tools = [
   "idle_do_nothing",
   "move_head",
   "go_to_sleep",
+  "toggle_translation_mode",
   "sweep_look",
   "remember",
   "forget",

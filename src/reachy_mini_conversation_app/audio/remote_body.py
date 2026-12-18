@@ -13,8 +13,12 @@ at INFO; no audio is kept. Control messages
 are JSON text frames with a ``type`` field and, where they carry one, a ``value`` field:
 
 - body -> app: ``hello`` (``token``, ``name``, ``version``, optional ``play_rate`` and
-  ``play_highpass_hz``), ``play_done``, ``listen`` (``on``/``off``)
-- app -> body: ``play_start``, ``play_end``, ``state`` (``asleep``/``awake``)
+  ``play_highpass_hz``), ``play_done``, ``listen`` (``on``/``off``),
+  ``translation_toggle`` (``trigger``: ``triple_tap``; asks the app to flip translation mode)
+- app -> body: ``play_start``, ``play_end``, ``state`` (``asleep``/``awake``),
+  ``translation_caption`` (``text``, ``turn_id``, ``is_final``, ``seq``; SDD 3-1-2),
+  ``translation_wait`` (``show``, ``reason``; SDD 3-1-3),
+  ``translation_mode`` (``enabled``, ``trigger``, ``session_action``; SDD 3-1-4)
 
 The WebSocket endpoint runs on the web server's event loop and the record/play
 loops on LocalStream's, so every hand-over between them goes through
@@ -285,6 +289,7 @@ class _Body:
         self.listening: bool | None = None  # None until the body reports its switch; treated as on
         self.playing = False  # between play_start and play_end
         self.awaiting_done = False  # between play_end and play_done (or its timeout)
+        self.translation_wait_shown = False  # muted-mic icon shown for this playback
         self.deaf_until = 0.0
         self.answer_started_at = 0.0  # monotonic time play_start was sent
         self.answer_bytes = 0  # answer PCM queued for the body since play_start
@@ -299,6 +304,9 @@ class _Body:
         if value is not None:
             message["value"] = value
         self.outbox.put_nowait(json.dumps(message))
+
+    def send_json(self, message: dict[str, object]) -> None:
+        self.outbox.put_nowait(json.dumps(message, ensure_ascii=False))
 
     def is_deaf(self) -> bool:
         """Whether mic frames are dropped: switch off, or half-duplex around playback."""
@@ -325,6 +333,8 @@ class RemoteBodyAudioIO:
         self._mic_frames: asyncio.Queue[NDArray[np.int16]] | None = None
         self._last_answer_audio_at = 0.0
         self._answer_cut = False  # a body dropped mid-answer: discard the rest of that answer
+        self._on_translation_toggle: Callable[[], None] | None = None
+        self._translation_mode_provider: Callable[[], bool] | None = None
 
     # ------------------------------------------------------------------
     # AudioIO, called from LocalStream's loop
@@ -359,6 +369,70 @@ class RemoteBodyAudioIO:
     def flush(self) -> None:
         """Stop sending the current answer and tell the body it has ended."""
         self._call_on_body_loop(self._cut_answer)
+
+    def send_translation_caption(self, caption: dict[str, object]) -> None:
+        """Queue one translation caption for the body; dropped with no body."""
+        self._call_on_body_loop(self._on_translation_caption, caption)
+
+    def _on_translation_caption(self, caption: dict[str, object]) -> None:
+        body = self._body
+        if body is None:
+            return
+        body.send_json(
+            {
+                "type": "translation_caption",
+                "text": caption.get("text", ""),
+                "turn_id": caption.get("turn_id", ""),
+                "is_final": bool(caption.get("is_final")),
+                "seq": caption.get("seq", 0),
+            }
+        )
+
+    def send_translation_mode(self, mode: dict[str, object]) -> None:
+        """Queue one translation_mode notice for the body; dropped with no body."""
+        self._call_on_body_loop(self._on_translation_mode, mode)
+
+    def _translation_mode_enabled(self) -> bool:
+        if self._translation_mode_provider is None:
+            return False
+        try:
+            return bool(self._translation_mode_provider())
+        except Exception:
+            logger.exception("Translation mode provider failed; treating mode as off.")
+            return False
+
+    def _send_translation_wait(self, body: _Body, show: bool) -> None:
+        """Show or clear the muted-mic icon once per playback (SDD 3-1-3, D-08)."""
+        if body.translation_wait_shown == show:
+            return
+        body.translation_wait_shown = show
+        message: dict[str, object] = {"type": "translation_wait", "show": show}
+        if show:
+            message["reason"] = "speaking"
+        body.send_json(message)
+
+    def _on_translation_mode(self, mode: dict[str, object]) -> None:
+        body = self._body
+        if body is None:
+            return
+        if not mode.get("enabled"):
+            self._send_translation_wait(body, False)
+        message: dict[str, object] = {
+            "type": "translation_mode",
+            "enabled": bool(mode.get("enabled")),
+            "trigger": str(mode.get("trigger", "voice")),
+        }
+        if mode.get("session_action"):
+            message["session_action"] = str(mode["session_action"])
+        body.send_json(message)
+
+    def set_translation_toggle_handler(self, handler: Callable[[], None]) -> None:
+        """Register the app callback for a body's triple-tap translation_toggle."""
+        self._on_translation_toggle = handler
+
+    def set_translation_mode_provider(self, provider: Callable[[], bool]) -> None:
+        """Register how to read the current mode, sent to a body when it connects."""
+        self._translation_mode_provider = provider
 
     def mount(self, app: FastAPI, is_awake: Callable[[], bool]) -> None:
         """Register ``/body`` when a token is set; ``is_awake`` drives the ``state`` messages."""
@@ -481,6 +555,15 @@ class RemoteBodyAudioIO:
             body.frame_bytes,
             highpass,
         )
+        # A reconnecting body may have missed the toggle notice; sync the
+        # current state before the state task starts sending (outbox order).
+        if self._translation_mode_provider is not None:
+            try:
+                enabled = bool(self._translation_mode_provider())
+            except Exception:
+                logger.exception("Translation mode provider failed; not syncing body state.")
+            else:
+                body.send_json({"type": "translation_mode", "enabled": enabled, "trigger": "sync"})
 
     def _detach(self, body: _Body) -> None:
         body.cancel_timers()
@@ -562,6 +645,23 @@ class RemoteBodyAudioIO:
             if body.listening != listening:
                 body.listening = listening
                 logger.info("Remote body %r listen switch %s.", body.name, value)
+        elif message_type == "translation_toggle":
+            trigger = message.get("trigger")
+            if trigger not in (None, "triple_tap"):
+                logger.warning(
+                    "Remote body %r sent translation_toggle trigger=%r; expected triple_tap.",
+                    body.name,
+                    str(trigger)[:16],
+                )
+                return
+            if self._on_translation_toggle is None:
+                logger.warning("Remote body %r asked to toggle translation mode; no handler registered.", body.name)
+                return
+            logger.info("Remote body %r asked to toggle translation mode (triple tap).", body.name)
+            try:
+                self._on_translation_toggle()
+            except Exception:
+                logger.exception("Translation toggle handler failed.")
         else:
             logger.debug("Ignoring remote body message type %r.", str(message_type)[:32])
 
@@ -593,6 +693,10 @@ class RemoteBodyAudioIO:
             if body.highpass is not None:
                 body.highpass.reset()
             body.send_control("play_start")
+            if self._translation_mode_enabled():
+                # Caption-turn audio never reaches here, so playback in
+                # translation mode is the English speech turn (D-08).
+                self._send_translation_wait(body, True)
         body.levels.add_model(audio)
         self._queue_answer_pcm(body, self._to_play_rate(body, audio, sample_rate))
         if body.answer_end_timer is not None:
@@ -679,6 +783,7 @@ class RemoteBodyAudioIO:
             body.play_done_timer.cancel()
             body.play_done_timer = None
         body.awaiting_done = False
+        self._send_translation_wait(body, False)  # release only after play_done (D-30)
         body.deaf_until = time.monotonic() + HALF_DUPLEX_MARGIN_S
 
     def _on_play_done_timeout(self, body: _Body) -> None:
@@ -686,6 +791,7 @@ class RemoteBodyAudioIO:
         if body is not self._body or not body.awaiting_done:
             return
         body.awaiting_done = False
+        self._send_translation_wait(body, False)  # never leave the icon stuck on
         logger.warning(
             "Remote body %r sent no play_done within %.1f s of expected playback end; listening again.",
             body.name,

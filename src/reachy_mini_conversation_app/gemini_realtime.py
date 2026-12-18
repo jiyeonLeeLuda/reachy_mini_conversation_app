@@ -1,7 +1,9 @@
 """Gemini Live API realtime conversation backend."""
 
 from __future__ import annotations
+import os
 import json
+import time
 import uuid
 import random
 import asyncio
@@ -40,6 +42,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Translation spike logging: extra per-turn measurement lines, enabled only
+# when TRANSLATION_SPIKE_LOG=1. No behavior change when disabled.
+_SPIKE_LOG: bool = os.environ.get("TRANSLATION_SPIKE_LOG") == "1"
+
 # ---------------------------------------------------------------------------
 # Tuning constants (adjust at module top before modifying session internals)
 # ---------------------------------------------------------------------------
@@ -48,6 +54,62 @@ GEMINI_OUTPUT_SAMPLE_RATE: int = 24000
 RECONNECT_MAX_ATTEMPTS: int = 5
 RECONNECT_BASE_DELAY_S: float = 1.0
 _FALLBACK_OUTPUT_SAMPLE_RATE: int = 16000
+
+# Translation mode (SDD ch.3-4): direction comes from the output text language.
+# Enabled by TRANSLATION_MODE=1, a translation profile, or the stage-3
+# voice toggle; set_translation_mode() overrides env/profile.
+TRANSLATION_PROFILES: frozenset[str] = frozenset({"translation", "translation_spike"})
+_TRANSLATION_SILENCE_MARKERS: frozenset[str] = frozenset({"<no speech>", "{pause}"})
+TRANSLATION_ON_PHRASE = "번역 모드 켜줘"
+TRANSLATION_OFF_PHRASE = "번역 모드 꺼줘"
+
+
+def _normalize_translation_command(text: str) -> str:
+    """Normalize spacing/punctuation for exact fixed-phrase matching (D-33/D-39)."""
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def translation_command(text: str) -> bool | None:
+    """Return True/False for the fixed on/off phrases, else None."""
+    normalized = _normalize_translation_command(text)
+    if normalized == _normalize_translation_command(TRANSLATION_ON_PHRASE):
+        return True
+    if normalized == _normalize_translation_command(TRANSLATION_OFF_PHRASE):
+        return False
+    return None
+
+
+def _classify_output_language(text: str) -> str | None:
+    """Return "ko" or "en" by letter counts, or None when ambiguous/empty."""
+    hangul = sum(1 for ch in text if "\uac00" <= ch <= "\ud7a3" or "\u3131" <= ch <= "\u3163")
+    latin = sum(1 for ch in text if ch.isascii() and ch.isalpha())
+    if hangul == latin:
+        return None
+    return "ko" if hangul > latin else "en"
+
+
+def _strip_translation_silence_markers(text: str) -> str:
+    """Remove silence markers the model may prefix to a translation.
+
+    In an AUDIO session the model sometimes emits "<no speech>" (often
+    split across transcription chunks, e.g. "<no" first) before the
+    Korean caption text. The marker must not reach the caption or the
+    language classifier: its Latin letters would route the turn to
+    speech and play the audio that caption turns must drop.
+    """
+    cleaned = text
+    for marker in _TRANSLATION_SILENCE_MARKERS:
+        cleaned = cleaned.replace(marker, "")
+    return cleaned.strip()
+
+
+def _is_partial_silence_marker(text: str) -> bool:
+    """True when text is only the beginning of a silence marker."""
+    return bool(text) and any(
+        marker.startswith(text) and text != marker
+        for marker in _TRANSLATION_SILENCE_MARKERS
+    )
+
 
 # Gemini Live prebuilt voice catalog (validate via real calls per Task 5)
 GEMINI_AVAILABLE_VOICES: list[str] = [
@@ -209,6 +271,8 @@ class GeminiRealtimeHandler(ConversationHandler):
         super().__init__()
         self.deps = deps
         self.instance_path = instance_path
+        # Let the toggle_translation_mode tool reach this handler (general profiles).
+        deps.toggle_translation_mode = self._request_translation_mode_toggle
 
         # Duck-typing contract: console.py _backend_connected() checks this.
         self.connection: "AsyncSession | None" = None
@@ -241,6 +305,34 @@ class GeminiRealtimeHandler(ConversationHandler):
         self._is_speaking_current_turn: bool = False
         self._input_transcript_buffer: str = ""
         self._output_transcript_buffer: str = ""
+
+        # Translation routing state (SDD 4-1-2): per-turn direction, the model
+        # audio held until the first output chunk classifies the turn, and the
+        # previous turn's direction for ambiguous/empty output (D-06).
+        self._translation_mode_override: bool | None = None
+        self._translation_direction: str | None = None  # None, "caption", "speech"
+        self._translation_previous_direction: str | None = None
+        self._translation_audio_buffer: list[NDArray[np.int16]] = []
+        self._translation_buffered_bytes: int = 0
+        self._translation_dropped_bytes: int = 0
+        self._translation_turn_counter: int = 0
+        self._translation_turn_id: str | None = None
+        self._translation_caption_seq: int = 0
+        self._translation_command: bool | None = None  # fixed phrase seen this turn
+        self._translation_previous_profile: str | None = None
+        self._translation_toggle_task: asyncio.Task[None] | None = None
+        self._translation_toggle_lock = asyncio.Lock()  # voice and triple tap must not restart together
+
+        # Translation spike logging counters (only used when _SPIKE_LOG).
+        self._spike_turn_started_at: Optional[float] = None
+        self._spike_first_input_at: Optional[float] = None
+        self._spike_first_output_at: Optional[float] = None
+        self._spike_first_audio_at: Optional[float] = None
+        self._spike_input_chunks: int = 0
+        self._spike_interim_input_chunks: int = 0
+        self._spike_output_chunks: int = 0
+        self._spike_audio_chunks: int = 0
+        self._spike_audio_bytes: int = 0
 
         # Task 3: parallel tool-call batching state.
         # call_ids of every function_call (across all groups) that has not yet returned.
@@ -280,6 +372,263 @@ class GeminiRealtimeHandler(ConversationHandler):
         if self._voice_override:
             return self._voice_override
         return (getattr(config, "GEMINI_VOICE", None) or "Kore").strip() or "Kore"
+
+    # ------------------------------------------------------------------
+    # Translation routing (SDD 4-1-2)
+    # ------------------------------------------------------------------
+
+    def set_translation_mode(self, enabled: bool | None) -> None:
+        """Force translation routing on/off, or None to follow env/profile."""
+        self._translation_mode_override = enabled
+
+    def _translation_mode_enabled(self) -> bool:
+        if self._translation_mode_override is not None:
+            return self._translation_mode_override
+        if os.environ.get("TRANSLATION_MODE") == "1":
+            return True
+        profile = (getattr(config, "REACHY_MINI_CUSTOM_PROFILE", None) or "").strip()
+        return profile in TRANSLATION_PROFILES
+
+    def translation_mode_enabled(self) -> bool:
+        """Public state for console wake-word suppression (D-19)."""
+        return self._translation_mode_enabled()
+
+    async def toggle_translation_mode(self, enabled: bool, *, trigger: str = "voice") -> bool:
+        """Toggle translation mode, one restart at a time (voice or triple tap)."""
+        async with self._translation_toggle_lock:
+            return await self._toggle_translation_mode_locked(enabled, trigger=trigger)
+
+    async def flip_translation_mode(self, *, trigger: str = "triple_tap") -> bool:
+        """Flip translation mode; the current state is read under the toggle lock."""
+        async with self._translation_toggle_lock:
+            return await self._toggle_translation_mode_locked(not self._translation_mode_enabled(), trigger=trigger)
+
+    async def _toggle_translation_mode_locked(self, enabled: bool, *, trigger: str = "voice") -> bool:
+        """Switch profile/routing, notify the body, close and reconnect (D-41).
+
+        Returns False when already in the requested state. The current
+        session is closed by _restart_session() and a new one is opened
+        with the translation profile (on) or the previous profile (off),
+        so system instructions are restored by reconnect (D-17).
+        """
+        if self._translation_mode_enabled() == enabled:
+            return False
+        if enabled:
+            current = (getattr(config, "REACHY_MINI_CUSTOM_PROFILE", None) or "").strip() or None
+            if current not in TRANSLATION_PROFILES:
+                self._translation_previous_profile = current
+            set_custom_profile("translation")
+            self.set_translation_mode(True)
+            self._startup_greeting_sent = True  # translation profile stays silent
+        else:
+            set_custom_profile(self._translation_previous_profile)
+            self._translation_previous_profile = None
+            self.set_translation_mode(False)
+            self._startup_greeting_sent = False
+        core_tools.initialize_tools(force=True)
+        self._reset_translation_turn(keep_direction=False)
+        self._translation_previous_direction = None
+        mode: dict[str, Any] = {"enabled": enabled, "trigger": trigger}
+        if not enabled:
+            mode["session_action"] = "close"
+        await self.output_queue.put(AdditionalOutputs({"role": "translation_mode", "content": mode}))
+        logger.info("[translation] mode enabled=%s trigger=%s", enabled, trigger)
+        if self._client is not None:
+            await self._restart_session()
+        return True
+
+    def _schedule_translation_toggle(self, enabled: bool, *, trigger: str = "voice") -> None:
+        if self._translation_toggle_task is not None and not self._translation_toggle_task.done():
+            return
+        self._translation_toggle_task = asyncio.create_task(
+            self.toggle_translation_mode(enabled, trigger=trigger),
+            name="translation-mode-toggle",
+        )
+
+    def _request_translation_mode_toggle(self, enabled: bool) -> dict[str, Any]:
+        """Tool entrypoint: schedule the toggle and return at once.
+
+        Blocking would deadlock: toggling restarts the session, whose teardown
+        shuts down the tool manager, which waits for this very tool to finish
+        (same reason go_to_sleep is fire-and-forget).
+        """
+        self._schedule_translation_toggle(enabled, trigger="tool")
+        return {"status": "translation_mode_on" if enabled else "translation_mode_off"}
+
+    def _ensure_translation_turn(self) -> str:
+        if self._translation_turn_id is None:
+            self._translation_turn_counter += 1
+            self._translation_turn_id = f"turn-{self._translation_turn_counter:06d}"
+        return self._translation_turn_id
+
+    def _reset_translation_turn(self, *, keep_direction: bool) -> None:
+        if keep_direction and self._translation_direction is not None:
+            self._translation_previous_direction = self._translation_direction
+        self._translation_direction = None
+        self._translation_audio_buffer = []
+        self._translation_buffered_bytes = 0
+        self._translation_dropped_bytes = 0
+        self._translation_turn_id = None
+        self._translation_caption_seq = 0
+
+    async def _flush_translation_audio(self) -> None:
+        """Queue the held model audio for playback, in arrival order."""
+        buffered, self._translation_audio_buffer = self._translation_audio_buffer, []
+        self._translation_buffered_bytes = 0
+        for audio_array in buffered:
+            await self.output_queue.put((GEMINI_OUTPUT_SAMPLE_RATE, audio_array))
+        if buffered and not self._is_speaking_current_turn:
+            self._is_speaking_current_turn = True
+            self.deps.movement_manager.set_speaking(True)
+            self._mark_activity("assistant_audio_delta")
+
+    def _drop_translation_audio(self) -> None:
+        self._translation_dropped_bytes += self._translation_buffered_bytes
+        self._translation_audio_buffer = []
+        self._translation_buffered_bytes = 0
+
+    async def _queue_translation_caption(self, *, is_final: bool) -> None:
+        """Send the accumulated output text as one caption update (SDD 3-1-2)."""
+        text = _strip_translation_silence_markers(self._output_transcript_buffer.strip())
+        if not text or _is_partial_silence_marker(text):
+            return
+        caption = {
+            "text": text,
+            "turn_id": self._ensure_translation_turn(),
+            "is_final": is_final,
+            "seq": self._translation_caption_seq,
+        }
+        self._translation_caption_seq += 1
+        await self.output_queue.put(AdditionalOutputs({"role": "translation_caption", "content": caption}))
+        # Metadata only: utterance text never reaches the log (D-24).
+        logger.info(
+            "[translation] caption turn_id=%s seq=%d is_final=%s chars=%d dropped_audio_bytes=%d",
+            caption["turn_id"],
+            caption["seq"],
+            is_final,
+            len(text),
+            self._translation_dropped_bytes,
+        )
+
+    async def _classify_translation_turn(self, *, final: bool = False) -> None:
+        """Classify an unclassified turn from the accumulated output text."""
+        if self._translation_direction is not None:
+            return
+        text = _strip_translation_silence_markers(self._output_transcript_buffer.strip())
+        if not text or _is_partial_silence_marker(text):
+            # Silence-marker-only turn: drop the held audio, show nothing.
+            # A partial marker ("<no") waits for the next chunk unless the
+            # turn is ending, so its Latin letters never route to speech.
+            if self._output_transcript_buffer.strip() and (
+                final or not _is_partial_silence_marker(text)
+            ):
+                self._translation_direction = "caption"
+                self._drop_translation_audio()
+            return
+        language = _classify_output_language(text)
+        if language is None:
+            return  # wait for a later chunk; turn end falls back to D-06
+        self._translation_direction = "caption" if language == "ko" else "speech"
+        logger.info(
+            "[translation] classified turn_id=%s direction=%s buffered_audio_bytes=%d",
+            self._ensure_translation_turn(),
+            self._translation_direction,
+            self._translation_buffered_bytes,
+        )
+        if self._translation_direction == "caption":
+            self._drop_translation_audio()
+        else:
+            await self._flush_translation_audio()
+
+    # ------------------------------------------------------------------
+    # Translation spike logging (TRANSLATION_SPIKE_LOG=1 only)
+    # ------------------------------------------------------------------
+
+    def _spike_now(self) -> float:
+        """Seconds since the first spike event of this turn."""
+        now = time.monotonic()
+        if self._spike_turn_started_at is None:
+            self._spike_turn_started_at = now
+        return now - self._spike_turn_started_at
+
+    def _spike_log_transcription(
+        self, kind: str, transcription: Any, buffer_chars: Optional[int] = None
+    ) -> None:
+        """Log one transcription object, including empty-text objects."""
+        if not _SPIKE_LOG or transcription is None:
+            return
+        t = self._spike_now()
+        if kind == "input":
+            self._spike_input_chunks += 1
+            if self._spike_first_input_at is None:
+                self._spike_first_input_at = t
+        elif kind == "interim_input":
+            self._spike_interim_input_chunks += 1
+        elif kind == "output":
+            self._spike_output_chunks += 1
+            if self._spike_first_output_at is None:
+                self._spike_first_output_at = t
+        logger.info(
+            "[spike] transcription kind=%s t=%.3f chunk=%r buffer_chars=%s "
+            "language_code=%r finished=%r start_offset=%r end_offset=%r",
+            kind,
+            t,
+            None if self._translation_mode_enabled() else getattr(transcription, "text", None),
+            buffer_chars,
+            getattr(transcription, "language_code", None),
+            getattr(transcription, "finished", None),
+            getattr(transcription, "start_offset", None),
+            getattr(transcription, "end_offset", None),
+        )
+
+    def _spike_log_audio(self, nbytes: int) -> None:
+        """Count model audio; log the first chunk of the turn."""
+        if not _SPIKE_LOG:
+            return
+        t = self._spike_now()
+        self._spike_audio_chunks += 1
+        self._spike_audio_bytes += nbytes
+        if self._spike_first_audio_at is None:
+            self._spike_first_audio_at = t
+            logger.info("[spike] model_audio_first t=%.3f bytes=%d", t, nbytes)
+
+    def _spike_log_turn_summary(self, reason: str, final_input: str, final_output: str) -> None:
+        """Log per-turn totals (audio may be zero) and reset counters."""
+        if not _SPIKE_LOG:
+            return
+        if self._translation_mode_enabled():  # D-24: metadata only
+            final_input = final_output = ""
+
+        def fmt(value: Optional[float]) -> str:
+            return "None" if value is None else f"{value:.3f}"
+
+        logger.info(
+            "[spike] turn_summary reason=%s input_chunks=%d interim_input_chunks=%d "
+            "output_chunks=%d model_audio_chunks=%d model_audio_bytes=%d "
+            "model_audio_seconds=%.3f first_input_t=%s first_output_t=%s "
+            "first_audio_t=%s final_input=%r final_output=%r",
+            reason,
+            self._spike_input_chunks,
+            self._spike_interim_input_chunks,
+            self._spike_output_chunks,
+            self._spike_audio_chunks,
+            self._spike_audio_bytes,
+            self._spike_audio_bytes / 2 / GEMINI_OUTPUT_SAMPLE_RATE,
+            fmt(self._spike_first_input_at),
+            fmt(self._spike_first_output_at),
+            fmt(self._spike_first_audio_at),
+            final_input,
+            final_output,
+        )
+        self._spike_turn_started_at = None
+        self._spike_first_input_at = None
+        self._spike_first_output_at = None
+        self._spike_first_audio_at = None
+        self._spike_input_chunks = 0
+        self._spike_interim_input_chunks = 0
+        self._spike_output_chunks = 0
+        self._spike_audio_chunks = 0
+        self._spike_audio_bytes = 0
 
     def _get_output_sample_rate(self) -> int:
         """Return (and cache) the playback device sample rate."""
@@ -433,31 +782,79 @@ class GeminiRealtimeHandler(ConversationHandler):
 
     async def _process_message(self, message: types.LiveServerMessage) -> None:
         """Dispatch a single server message to the appropriate handler."""
-        # Raw audio output — put on queue for emit() to consume
+        translation = self._translation_mode_enabled()
+        # Fixed on/off phrases are commands, not utterances to translate
+        # (Q5/D-33/D-39). Peek at input transcription before audio handling
+        # so the model's translation of the phrase itself is suppressed.
+        sc_peek = message.server_content
+        if sc_peek is not None and sc_peek.input_transcription is not None:
+            peek_text = sc_peek.input_transcription.text or ""
+            if peek_text:
+                command = translation_command(self._input_transcript_buffer + peek_text)
+                if command is not None:
+                    self._translation_command = command
+        command_turn = self._translation_command is not None
+
+        # Raw audio output — put on queue for emit() to consume. In translation
+        # mode the audio is held until the first output chunk classifies the
+        # turn, then dropped (caption) or flushed first (speech) (SDD 4-1-2).
         if message.data:
             audio_bytes: bytes = message.data
+            self._spike_log_audio(len(audio_bytes))
             audio_array = np.frombuffer(audio_bytes, dtype=np.int16).reshape(1, -1)
-            await self.output_queue.put((GEMINI_OUTPUT_SAMPLE_RATE, audio_array))
-            # First audio chunk of a turn: signal speaking start
-            if not self._is_speaking_current_turn:
-                self._is_speaking_current_turn = True
-                self.deps.movement_manager.set_speaking(True)
-                self._mark_activity("assistant_audio_delta")
+            if command_turn:
+                pass  # drop the model's translation of the command phrase
+            elif translation and self._translation_direction == "caption":
+                self._translation_dropped_bytes += len(audio_bytes)
+            elif translation and self._translation_direction is None:
+                self._ensure_translation_turn()
+                self._translation_audio_buffer.append(audio_array)
+                self._translation_buffered_bytes += len(audio_bytes)
+            else:
+                await self.output_queue.put((GEMINI_OUTPUT_SAMPLE_RATE, audio_array))
+                # First audio chunk of a turn: signal speaking start
+                if not self._is_speaking_current_turn:
+                    self._is_speaking_current_turn = True
+                    self.deps.movement_manager.set_speaking(True)
+                    self._mark_activity("assistant_audio_delta")
 
         sc = message.server_content
         if sc is not None:
             # User speech transcription: accumulate and emit partials; flush on turn_complete
-            if sc.input_transcription is not None and sc.input_transcription.text:
-                self._input_transcript_buffer += sc.input_transcription.text
-                self._emit_transcript("user", self._input_transcript_buffer, final=False)
-                await self.output_queue.put(
-                    AdditionalOutputs({"role": "user_partial", "content": self._input_transcript_buffer})
+            if sc.input_transcription is not None:
+                if sc.input_transcription.text:
+                    self._input_transcript_buffer += sc.input_transcription.text
+                    if not translation and not command_turn:  # D-24 in translation mode
+                        self._emit_transcript("user", self._input_transcript_buffer, final=False)
+                        await self.output_queue.put(
+                            AdditionalOutputs({"role": "user_partial", "content": self._input_transcript_buffer})
+                        )
+                    self.deps.movement_manager.set_listening(True)
+                self._spike_log_transcription(
+                    "input", sc.input_transcription, len(self._input_transcript_buffer)
                 )
-                self.deps.movement_manager.set_listening(True)
 
-            # Assistant speech transcription: accumulate until turn_complete
-            if sc.output_transcription is not None and sc.output_transcription.text:
-                self._output_transcript_buffer += sc.output_transcription.text
+            # Interim input transcription (newer SDKs only): spike logging only
+            interim_input = getattr(sc, "interim_input_transcription", None)
+            if interim_input is not None:
+                self._spike_log_transcription("interim_input", interim_input)
+
+            # Assistant speech transcription: accumulate until turn_complete.
+            # In translation mode each chunk also classifies the turn (first
+            # classifiable chunk) and updates the caption progressively.
+            # Speech turns send captions too (D-36): the Korean speaker sees
+            # the English translation on screen while it plays.
+            if sc.output_transcription is not None:
+                if sc.output_transcription.text:
+                    self._output_transcript_buffer += sc.output_transcription.text
+                    if translation and not command_turn:
+                        self._ensure_translation_turn()
+                        await self._classify_translation_turn()
+                        if self._translation_direction is not None:
+                            await self._queue_translation_caption(is_final=False)
+                self._spike_log_transcription(
+                    "output", sc.output_transcription, len(self._output_transcript_buffer)
+                )
 
             # Interruption: drain output queue + flush hardware player + stop speaking
             if sc.interrupted:
@@ -470,28 +867,54 @@ class GeminiRealtimeHandler(ConversationHandler):
                     self._clear_queue()
                 self.deps.movement_manager.set_speaking(False)
                 self._is_speaking_current_turn = False
+                self._spike_log_turn_summary(
+                    "interrupted",
+                    self._input_transcript_buffer,
+                    self._output_transcript_buffer,
+                )
+                if translation:
+                    self._reset_translation_turn(keep_direction=True)
+                self._translation_command = None
 
             # Turn complete: finalize transcripts + stop speaking
             if sc.turn_complete:
                 self.deps.movement_manager.set_speaking(False)
                 self._is_speaking_current_turn = False
+                spike_final_input = self._input_transcript_buffer
+                spike_final_output = self._output_transcript_buffer
 
-                # Flush accumulated user transcript as final
-                if self._input_transcript_buffer:
-                    user_text = self._input_transcript_buffer
+                if command_turn:
+                    command = self._translation_command
+                    self._translation_command = None
                     self._input_transcript_buffer = ""
-                    self._emit_transcript("user", user_text, final=True)
-                    await self.output_queue.put(AdditionalOutputs({"role": "user", "content": user_text}))
-                    self._mark_activity("user_transcription_completed")
-                    self.deps.movement_manager.set_listening(False)
-
-                # Flush accumulated assistant transcript as final
-                if self._output_transcript_buffer:
-                    assistant_text = self._output_transcript_buffer
                     self._output_transcript_buffer = ""
-                    self._emit_transcript("assistant", assistant_text, final=True)
-                    await self.output_queue.put(AdditionalOutputs({"role": "assistant", "content": assistant_text}))
-                    self._mark_activity("assistant_transcript_done")
+                    self._reset_translation_turn(keep_direction=False)
+                    self.deps.movement_manager.set_listening(False)
+                    if command is not None:
+                        self._schedule_translation_toggle(command)
+                elif translation:
+                    await self._finish_translation_turn()
+                else:
+                    # Flush accumulated user transcript as final
+                    if self._input_transcript_buffer:
+                        user_text = self._input_transcript_buffer
+                        self._input_transcript_buffer = ""
+                        self._emit_transcript("user", user_text, final=True)
+                        await self.output_queue.put(AdditionalOutputs({"role": "user", "content": user_text}))
+                        self._mark_activity("user_transcription_completed")
+                        self.deps.movement_manager.set_listening(False)
+
+                    # Flush accumulated assistant transcript as final
+                    if self._output_transcript_buffer:
+                        assistant_text = self._output_transcript_buffer
+                        self._output_transcript_buffer = ""
+                        self._emit_transcript("assistant", assistant_text, final=True)
+                        await self.output_queue.put(
+                            AdditionalOutputs({"role": "assistant", "content": assistant_text})
+                        )
+                        self._mark_activity("assistant_transcript_done")
+
+                self._spike_log_turn_summary("turn_complete", spike_final_input, spike_final_output)
 
         if message.tool_call:
             function_calls = list(message.tool_call.function_calls or [])
@@ -519,6 +942,37 @@ class GeminiRealtimeHandler(ConversationHandler):
                 )
                 await self.output_queue.put(AdditionalOutputs({"role": "tool_use", "content": f"Used tool {fc.name}"}))
             self._mark_activity("tool_call_received")
+
+    async def _finish_translation_turn(self) -> None:
+        """Close one translation turn at turn_complete (SDD 3-5-1, D-06)."""
+        if self._input_transcript_buffer:
+            self._input_transcript_buffer = ""
+            self._mark_activity("user_transcription_completed")
+            self.deps.movement_manager.set_listening(False)
+        if self._translation_direction is None:
+            await self._classify_translation_turn(final=True)
+        if self._translation_direction is None:
+            # Ambiguous or empty output: keep the previous turn's direction.
+            # With no previous turn there is nothing to keep, so the held
+            # audio is dropped rather than played unclassified.
+            self._translation_direction = self._translation_previous_direction
+            if self._translation_direction == "speech":
+                await self._flush_translation_audio()
+            else:
+                self._drop_translation_audio()
+        if self._translation_direction is not None:
+            # Final caption for both directions (D-36 for speech turns).
+            await self._queue_translation_caption(is_final=True)
+        if self._output_transcript_buffer:
+            self._output_transcript_buffer = ""
+            self._mark_activity("assistant_transcript_done")
+        logger.info(
+            "[translation] turn_end turn_id=%s direction=%s dropped_audio_bytes=%d",
+            self._translation_turn_id,
+            self._translation_direction,
+            self._translation_dropped_bytes,
+        )
+        self._reset_translation_turn(keep_direction=True)
 
     async def _send_startup_greeting_prompt(self) -> None:
         """Inject the session greeting prompt once, immediately after the session opens.
