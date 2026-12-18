@@ -208,10 +208,10 @@ flowchart LR
 
 ---
 
-## 부록. 관련 커밋
+## 부록. 관련 레포와 커밋
 
-- 펌웨어 `jiyeonLeeLuda/reachy-mini-cores3` main `7092942`
-- 앱 개인 포크 `jiyeonLeeLuda/reachy_mini_conversation_app` `feat/remote-body` `abe2d29`
+- 펌웨어: [jiyeonLeeLuda/reachy-mini-cores3](https://github.com/jiyeonLeeLuda/reachy-mini-cores3) (main `7092942`)
+- 앱 개인 포크: [jiyeonLeeLuda/reachy_mini_conversation_app `feat/remote-body` 브랜치](https://github.com/jiyeonLeeLuda/reachy_mini_conversation_app/tree/feat/remote-body) (`abe2d29`)
 
 ## 부록. 예상 질문
 
